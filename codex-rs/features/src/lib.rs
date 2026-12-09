@@ -30,6 +30,7 @@ pub use feature_configs::GuardianV2ReviewScopeConfigToml;
 pub use feature_configs::GuardianV2TranscriptConfigToml;
 pub use feature_configs::GuardianV2TranscriptSource;
 pub use feature_configs::GuardianV3ConfigToml;
+pub use feature_configs::GuardianV3HousekeeperBatchLimit;
 pub use feature_configs::GuardianV3HousekeeperConfigToml;
 pub use feature_configs::GuardianV3ReviewerConfigToml;
 pub use feature_configs::MultiAgentV2ConfigToml;
@@ -113,6 +114,8 @@ pub enum Feature {
     DaybreakProgramPropagation,
     /// Restrict CLI resume of attributed local threads to their creator.
     CliResumeAccountCheck,
+    /// Fetch Statsig decisions for this harness.
+    StatsigGates,
     /// Removed no-op; use `tui.fullscreen_transcript` instead.
     TranscriptV2,
     // Stable.
@@ -156,6 +159,8 @@ pub enum Feature {
     CodeMode,
     /// Expose ranked tool discovery inside JavaScript code mode.
     CodeModeToolSearch,
+    /// Omit duplicate MCP text fallbacks when Code Mode prints the original result.
+    CodeModeMcpResultDedup,
     /// Removed compatibility flag for the configurable code-mode exec yield timeout.
     CodeModeBufferedExec,
     /// Run JavaScript code mode in the standalone host process.
@@ -172,6 +177,10 @@ pub enum Feature {
     CodeModeInterrupt,
     /// Removed compatibility flag for Code Mode tool description ordering.
     CodeModeToolDescriptionFirst,
+    /// Expose a separate TypeScript signature for each tool in ALL_TOOLS.
+    CodeModeAllToolsSchema,
+    /// Preserve sibling constraints when rendering composed schemas in Code Mode.
+    CodeModeSchemaComposition,
     /// Restrict model-visible tools to code mode entrypoints (`exec`, `wait`).
     CodeModeOnly,
     /// Keep eligible MCP/app and dynamic tools deferred in exec, only in Code Mode Only.
@@ -199,6 +208,8 @@ pub enum Feature {
     WriteStdinApproval,
     /// Expose the built-in request_permissions tool.
     RequestPermissionsTool,
+    /// Let the root agent inspect and propose changes to live settings.
+    ConfigTools,
     /// Allow the model to request web searches that fetch live content.
     WebSearchRequest,
     /// Allow the model to request web searches that fetch cached content.
@@ -222,10 +233,16 @@ pub enum Feature {
     DeferredExecutor,
     /// Describe each selected environment's filesystem and permissions separately.
     PerEnvironmentContext,
+    /// Keep environment IDs in the prompt and expose details through the info tool.
+    DeferEnvironmentContext,
+    /// Describe uniform workspace-write permissions without repeating paths or nested XML.
+    CompactFilesystemContext,
     /// Use the current working directory for turn diff display paths.
     CwdRelativeTurnDiffs,
     /// Enable runtime metrics snapshots via a manual reader.
     RuntimeMetrics,
+    /// Record the causes consumed by successful MCP runtime refreshes.
+    McpRefreshReasonTelemetry,
     /// Capture internal direct-tool dependency paths for turn attribution.
     CriticalPathTiming,
     /// Enable startup memory extraction and file-backed memory consolidation.
@@ -261,8 +278,12 @@ pub enum Feature {
     Collab,
     /// Enable task-path-based multi-agent routing.
     MultiAgentV2,
+    /// Omit the spawn model listing when model_catalog_in_context is enabled.
+    HideModelCatalogInContext,
     /// Keep spawn model choices in append-only context instead of tool descriptions.
     ModelCatalogInContext,
+    /// Expose the current spawn model choices through list_agent_models.
+    ModelCatalogLookup,
     /// Inherit client-defined dynamic tools in fresh V2 subagents.
     MultiAgentV2DynamicTools,
     /// Inherit configured thread environments instead of temporary turn selections.
@@ -322,7 +343,9 @@ pub enum Feature {
     ToolSearchAlwaysDeferMcpTools,
     /// Describe deferred tool namespaces in the model-visible world state.
     DeferredToolWorldState,
-    /// Publish retained command sessions through incremental world state.
+    /// List only namespace names in the deferred tools hint.
+    OmitToolNamespaceDescriptions,
+    /// Publish retained command sessions in world state.
     CommandSessionsWorldState,
     /// Track top-level tool definitions in world state and emit incremental context updates.
     IncrementalTools,
@@ -376,6 +399,10 @@ pub enum Feature {
     /// Requirements-only gate: this should be set from requirements, not user config.
     /// Permission does not establish Voice availability or provider support.
     InAppVoice,
+    /// Allow clients to offer pets. This does not select or show a pet.
+    Pets,
+    /// Allow creating custom pets. Clients must also check that pets are allowed.
+    PetsCreation,
     /// Allow desktop apps to run local automations.
     ///
     /// Requirements-only gate: this should be set from requirements, not user config.
@@ -414,6 +441,8 @@ pub enum Feature {
     ExternalMigration,
     /// Enable extension-backed image generation.
     ImageGeneration,
+    /// Load the image generation tool definition on demand in code mode.
+    DeferImageGeneration,
     /// Allow the image-generation tool to request a backend-assembled GIF.
     ImageGenerationAnimation,
     /// Omit inline image and audio content from app-server item notifications.
@@ -438,7 +467,9 @@ pub enum Feature {
     SkillMcpDependencyInstall,
     /// Omit descriptions from the model-visible available-skills catalog.
     OmitSkillDescriptions,
-    /// Run cheap skill-search methods in shadow mode and emit experiment metrics.
+    /// Show only the root alias for host skills with a predictable relative path.
+    CompressSkillPaths,
+    /// Removed compatibility flag for shadow skill ranking.
     SkillSearch,
     /// Append skill additions and edits within a cumulative context budget.
     SkillCatalogDeltas,
@@ -452,8 +483,12 @@ pub enum Feature {
     SendAsyncMessage,
     /// Allow root agents to send async user messages without model catalog support.
     SendMessageToUserAsync,
+    /// Defer async user messaging tools when native tool search is available.
+    DeferAsyncUserMessaging,
     /// Enable automatic review for approval prompts.
     GuardianApproval,
+    /// Capture speech from local recordings for automatic approval reviews.
+    GuardianAudioTranscription,
     /// Include standalone additional-context tool outputs in Guardian review history.
     GuardianIncludeAdditionalContext,
     /// Forward private reviewer items and interruptions to raw-event observers.
@@ -467,6 +502,8 @@ pub enum Feature {
     GuardianRootHandoffContext,
     /// Review state-changing MAv2 calls and preserve native calls in Guardian history.
     GuardianNativeMultiAgentHistory,
+    /// Removed compatibility flag. Native MAv2 reviews frame the pending call automatically.
+    GuardianNativeActionFraming,
     /// Include the verified enclosing invocation in nested Guardian approvals.
     GuardianNestedApprovalContext,
     /// Include completed node_repl or cua_repl Code Mode responses in Guardian reviews.
@@ -485,10 +522,14 @@ pub enum Feature {
     GuardianV2DecisionsComparison,
     /// Enable Guardian V3 integrations.
     GuardianV3,
+    /// Observe Guardian V3 alongside the existing automatic reviewer.
+    GuardianV3Shadow,
     /// Removed compatibility flag for the unused Guardian extension prototype.
     GuardianExt,
     /// Enable persisted thread goals and automatic goal continuation.
     Goals,
+    /// Load native goal tool definitions on demand when tool search is available.
+    DeferGoalTools,
     /// Add current context-window metadata to model-visible context.
     TokenBudget,
     /// Enables experimental context management.
@@ -497,6 +538,8 @@ pub enum Feature {
     RolloutBudget,
     /// Append trusted response configuration items when the selected reasoning effort changes.
     ReasoningEffortOverride,
+    /// Enable Dot conversations in the terminal interface.
+    TuiDots,
     /// Add current-time reminders to model-visible context.
     CurrentTimeReminder,
     /// Use UTC for the date in model-visible environment context.
@@ -637,6 +680,7 @@ pub struct Features {
     legacy_usages: BTreeSet<LegacyFeatureUsage>,
     /// Spawned agents require their own opt-in, independent of the root feature flag.
     pub subagent_async_messages_enabled: bool,
+    pub async_messages_in_code_mode: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -680,6 +724,10 @@ impl Features {
 
     pub fn enabled(&self, f: Feature) -> bool {
         self.enabled.contains(&f)
+    }
+
+    pub fn defer_image_generation_enabled(&self) -> bool {
+        self.enabled(Feature::DeferImageGeneration)
     }
 
     /// Whether to advertise GIF output in the image-generation tool.
@@ -819,7 +867,7 @@ impl Features {
                 "personality" | "plugin_discovery_prefetch" | "plugin_hooks" => {
                     continue;
                 }
-                "skill_env_var_dependency_prompt" => {
+                "skill_env_var_dependency_prompt" | "skill_search" => {
                     continue;
                 }
                 "terminal_resize_reflow" => {
@@ -1048,10 +1096,13 @@ pub struct FeaturesToml {
 
 impl Features {
     fn apply_toml(&mut self, features: &FeaturesToml) {
-        if let Some(FeatureToml::Config(config)) = &features.send_message_to_user_async
-            && let Some(subagents) = config.subagents
-        {
-            self.subagent_async_messages_enabled = subagents;
+        if let Some(FeatureToml::Config(config)) = &features.send_message_to_user_async {
+            if let Some(subagents) = config.subagents {
+                self.subagent_async_messages_enabled = subagents;
+            }
+            if let Some(direct_only) = config.direct_only {
+                self.async_messages_in_code_mode = !direct_only;
+            }
         }
         let entries = features.entries();
         self.apply_map(&entries);
@@ -1092,6 +1143,11 @@ impl FeaturesToml {
         }
         if let Some(enabled) = self.guardianv3.as_ref().and_then(FeatureToml::enabled) {
             entries.insert(Feature::GuardianV3.key().to_string(), enabled);
+        }
+        if let Some(FeatureToml::Config(config)) = &self.guardianv3
+            && let Some(enabled) = config.shadow_enabled
+        {
+            entries.insert(Feature::GuardianV3Shadow.key().to_string(), enabled);
         }
         if let Some(enabled) = self.multi_agent_v2.as_ref().and_then(FeatureToml::enabled) {
             entries.insert(Feature::MultiAgentV2.key().to_string(), enabled);
@@ -1200,6 +1256,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         default_enabled: false,
     },
     FeatureSpec {
+        id: Feature::StatsigGates,
+        key: "statsig_gates",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
         id: Feature::DaemonAutoStart,
         key: "daemon_auto_start",
         stage: Stage::Stable,
@@ -1214,7 +1276,11 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::TuiMultiBackend,
         key: "tui_multi_backend",
-        stage: Stage::UnderDevelopment,
+        stage: Stage::Experimental {
+            name: "Local and Cloud tasks",
+            menu_description: "Restart a local macOS or Linux TUI for /agents.",
+            announcement: "",
+        },
         default_enabled: false,
     },
     FeatureSpec {
@@ -1341,6 +1407,18 @@ pub const FEATURES: &[FeatureSpec] = &[
         default_enabled: false,
     },
     FeatureSpec {
+        id: Feature::DeferEnvironmentContext,
+        key: "defer_environment_context",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::CompactFilesystemContext,
+        key: "compact_filesystem_context",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
         id: Feature::CwdRelativeTurnDiffs,
         key: "cwd_relative_turn_diffs",
         stage: Stage::UnderDevelopment,
@@ -1395,6 +1473,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         default_enabled: false,
     },
     FeatureSpec {
+        id: Feature::CodeModeMcpResultDedup,
+        key: "code_mode_mcp_result_dedup",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
         id: Feature::CodeModeBufferedExec,
         key: "code_mode_buffered_exec",
         stage: Stage::Removed,
@@ -1440,6 +1524,18 @@ pub const FEATURES: &[FeatureSpec] = &[
         id: Feature::CodeModeToolDescriptionFirst,
         key: "code_mode_tool_description_first",
         stage: Stage::Removed,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::CodeModeAllToolsSchema,
+        key: "code_mode_all_tools_schema",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::CodeModeSchemaComposition,
+        key: "code_mode_schema_composition",
+        stage: Stage::UnderDevelopment,
         default_enabled: false,
     },
     FeatureSpec {
@@ -1517,6 +1613,12 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::RuntimeMetrics,
         key: "runtime_metrics",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::McpRefreshReasonTelemetry,
+        key: "mcp_refresh_reason_telemetry",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
     },
@@ -1613,6 +1715,12 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::RequestPermissionsTool,
         key: "request_permissions_tool",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::ConfigTools,
+        key: "config_tools",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
     },
@@ -1751,10 +1859,22 @@ pub const FEATURES: &[FeatureSpec] = &[
         default_enabled: false,
     },
     FeatureSpec {
+        id: Feature::HideModelCatalogInContext,
+        key: "hide_model_catalog_in_context",
+        stage: Stage::Stable,
+        default_enabled: true,
+    },
+    FeatureSpec {
         id: Feature::ModelCatalogInContext,
         key: "model_catalog_in_context",
-        stage: Stage::UnderDevelopment,
-        default_enabled: false,
+        stage: Stage::Stable,
+        default_enabled: true,
+    },
+    FeatureSpec {
+        id: Feature::ModelCatalogLookup,
+        key: "model_catalog_lookup",
+        stage: Stage::Stable,
+        default_enabled: true,
     },
     FeatureSpec {
         id: Feature::MultiAgentV2DynamicTools,
@@ -1855,8 +1975,8 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::McpSharedReplCwd,
         key: "mcp_shared_repl_cwd",
-        stage: Stage::UnderDevelopment,
-        default_enabled: false,
+        stage: Stage::Stable,
+        default_enabled: true,
     },
     FeatureSpec {
         id: Feature::McpLazyStdioStartup,
@@ -1919,10 +2039,16 @@ pub const FEATURES: &[FeatureSpec] = &[
         default_enabled: true,
     },
     FeatureSpec {
-        id: Feature::CommandSessionsWorldState,
-        key: "command_sessions_world_state",
+        id: Feature::OmitToolNamespaceDescriptions,
+        key: "omit_tool_namespace_descriptions",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::CommandSessionsWorldState,
+        key: "command_sessions_world_state",
+        stage: Stage::Stable,
+        default_enabled: true,
     },
     FeatureSpec {
         id: Feature::IncrementalTools,
@@ -2051,6 +2177,18 @@ pub const FEATURES: &[FeatureSpec] = &[
         default_enabled: true,
     },
     FeatureSpec {
+        id: Feature::Pets,
+        key: "pets",
+        stage: Stage::Stable,
+        default_enabled: true,
+    },
+    FeatureSpec {
+        id: Feature::PetsCreation,
+        key: "pets_creation",
+        stage: Stage::Stable,
+        default_enabled: true,
+    },
+    FeatureSpec {
         id: Feature::InAppLocalAutomation,
         key: "in_app_local_automation",
         stage: Stage::Stable,
@@ -2123,6 +2261,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         default_enabled: true,
     },
     FeatureSpec {
+        id: Feature::DeferImageGeneration,
+        key: "defer_image_generation",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
         id: Feature::ImageGenerationAnimation,
         key: "image_generation_animation",
         stage: Stage::UnderDevelopment,
@@ -2191,14 +2335,20 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::OmitSkillDescriptions,
         key: "omit_skill_descriptions",
+        stage: Stage::Stable,
+        default_enabled: true,
+    },
+    FeatureSpec {
+        id: Feature::CompressSkillPaths,
+        key: "compress_skill_paths",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
     },
     FeatureSpec {
         id: Feature::SkillSearch,
         key: "skill_search",
-        stage: Stage::Stable,
-        default_enabled: true,
+        stage: Stage::Removed,
+        default_enabled: false,
     },
     FeatureSpec {
         id: Feature::SkillCatalogDeltas,
@@ -2243,6 +2393,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         default_enabled: false,
     },
     FeatureSpec {
+        id: Feature::DeferAsyncUserMessaging,
+        key: "defer_async_user_messaging",
+        stage: Stage::Stable,
+        default_enabled: true,
+    },
+    FeatureSpec {
         id: Feature::TerminalVisualizationInstructions,
         key: "terminal_visualization_instructions",
         stage: Stage::UnderDevelopment,
@@ -2253,6 +2409,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         key: "guardian_approval",
         stage: Stage::Stable,
         default_enabled: true,
+    },
+    FeatureSpec {
+        id: Feature::GuardianAudioTranscription,
+        key: "guardian_audio_transcription",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
     },
     FeatureSpec {
         id: Feature::GuardianIncludeAdditionalContext,
@@ -2288,6 +2450,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         id: Feature::GuardianNativeMultiAgentHistory,
         key: "guardian_native_multi_agent_history",
         stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::GuardianNativeActionFraming,
+        key: "guardian_native_action_framing",
+        stage: Stage::Removed,
         default_enabled: false,
     },
     FeatureSpec {
@@ -2345,6 +2513,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         default_enabled: false,
     },
     FeatureSpec {
+        id: Feature::GuardianV3Shadow,
+        key: "guardianv3.shadow_enabled",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
         id: Feature::GuardianExt,
         key: "guardian_ext",
         stage: Stage::Removed,
@@ -2353,6 +2527,12 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::Goals,
         key: "goals",
+        stage: Stage::Stable,
+        default_enabled: true,
+    },
+    FeatureSpec {
+        id: Feature::DeferGoalTools,
+        key: "defer_goal_tools",
         stage: Stage::Stable,
         default_enabled: true,
     },
@@ -2379,6 +2559,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         key: "reasoning_effort_override",
         stage: Stage::Stable,
         default_enabled: true,
+    },
+    FeatureSpec {
+        id: Feature::TuiDots,
+        key: "tui_dots",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
     },
     FeatureSpec {
         id: Feature::CurrentTimeReminder,
@@ -2426,13 +2612,13 @@ pub const FEATURES: &[FeatureSpec] = &[
         id: Feature::GcpSetupWizard,
         key: "gcp_setup_wizard",
         stage: Stage::Stable,
-        default_enabled: false,
+        default_enabled: true,
     },
     FeatureSpec {
         id: Feature::GatewaySetupWizard,
         key: "gateway_setup_wizard",
         stage: Stage::Stable,
-        default_enabled: false,
+        default_enabled: true,
     },
     FeatureSpec {
         id: Feature::Personality,

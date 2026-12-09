@@ -143,6 +143,9 @@ impl SelectMode {
 impl TranscriptView {
     /// Enter at the accepted Find hit, preferring the bottommost visible selectable position.
     pub(crate) fn begin_select_mode(&mut self, cells: &[Arc<dyn HistoryCell>]) -> bool {
+        if self.dot_focus.is_some() || self.begin_dot_navigation(cells) {
+            return true;
+        }
         if self.select_mode.is_some() {
             return true;
         }
@@ -186,13 +189,22 @@ impl TranscriptView {
     }
 
     pub(crate) fn is_select_mode(&self) -> bool {
+        if self.dot_focus.is_some() {
+            return true;
+        }
         self.select_mode.is_some()
     }
 
     /// Finish an explicit beginning traversal after the last older page is installed.
-    pub(crate) fn complete_select_beginning(&mut self, cells: &[Arc<dyn HistoryCell>]) {
+    pub(crate) fn finish_jump_to_beginning(&mut self, cells: &[Arc<dyn HistoryCell>]) {
+        if self.has_dot_focus() && self.select_mode.is_none() {
+            self.focus_first_dot_message(cells);
+            return;
+        }
         if self.select_mode.is_some() {
             self.move_select_cursor(cells, CursorMotion::Beginning);
+        } else {
+            self.jump_to_beginning(cells);
         }
     }
 
@@ -215,6 +227,12 @@ impl TranscriptView {
         key: KeyEvent,
         cells: &[Arc<dyn HistoryCell>],
     ) -> Option<ViewAction> {
+        if self.dot_focus.is_some()
+            && key.kind != KeyEventKind::Release
+            && let Some(action) = self.dot_key(key, cells)
+        {
+            return Some(action);
+        }
         if self.select_mode.is_none() || key.kind == KeyEventKind::Release {
             return None;
         }
@@ -350,9 +368,21 @@ impl TranscriptView {
         Some(ViewAction::Changed)
     }
 
+    pub(crate) fn finish_select_copy(&mut self) {
+        if self.has_dot_focus() {
+            self.end_select_mode();
+            return;
+        }
+        self.jump_to_latest();
+    }
+
     fn exit_select_mode(&mut self) -> ViewAction {
         self.end_select_mode();
         self.close_search_after_select_mode();
+        if self.dot_focus.is_some() {
+            return ViewAction::Changed;
+        }
+
         ViewAction::ExitSelectMode
     }
 
@@ -413,7 +443,18 @@ impl TranscriptView {
             Scope::Block(block) => block.swap(),
         }
         mode.preferred_column = None;
+        // A mouse sweep can include bytes beyond both pointer glyphs. Swapping
+        // changes which endpoint moves, but only motion should resize the range.
+        let swept = self
+            .selection
+            .as_ref()
+            .and_then(|s| s.mouse_endpoints.map(|(a, b)| (s.end, s.start, (b, a))));
         self.sync_select_range(cells);
+        if let (Some(selection), Some((start, end, pointers))) = (&mut self.selection, swept) {
+            selection.start = start;
+            selection.end = end;
+            selection.mouse_endpoints = Some(pointers);
+        }
         self.reveal_select_cursor(cells);
     }
 
@@ -511,9 +552,16 @@ impl TranscriptView {
             return;
         };
         let (start, end, unit) = (selection.start, selection.end, selection.unit());
+        let mouse_endpoints = selection.mouse_endpoints;
         let snapshot = self.snapshot_cells();
         let cells = snapshot.as_deref().unwrap_or_default();
         let mark = has_range.then(|| {
+            if let Some((anchor, active)) = mouse_endpoints {
+                return Mark {
+                    active,
+                    ..Mark::at(anchor, unit)
+                };
+            }
             if self.anchor_order(cells, start) <= self.anchor_order(cells, end) {
                 let active = self.before_grapheme(cells, end);
                 let anchor_end = self
@@ -561,6 +609,14 @@ impl TranscriptView {
         layout: &TextLayout,
         cells: &[Arc<dyn HistoryCell>],
     ) {
+        if self.has_dot_focus()
+            && self
+                .selection
+                .as_ref()
+                .is_some_and(|s| s.start.key != anchor.key)
+        {
+            return;
+        }
         let text = layout.text();
         let containing = text
             .grapheme_indices(/*is_extended*/ true)

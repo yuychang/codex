@@ -12,8 +12,11 @@ mod copy_mode;
 mod disclosure;
 mod document;
 pub(crate) use document::DocumentPosition;
+pub(crate) use document::DocumentTarget;
+mod dot_navigation;
 mod follow_control;
 mod footer;
+mod image_requests;
 mod input;
 mod layout;
 mod mutations;
@@ -26,6 +29,7 @@ mod text;
 mod turn_details;
 mod turn_tip;
 
+use crate::terminal_hyperlinks::bidi;
 use std::sync::Arc;
 
 use crate::chatwidget::ActiveCellTranscriptKey;
@@ -49,6 +53,7 @@ use select_mode::SelectMode;
 use selection::Selection;
 use snapshot::ViewSnapshot;
 pub(crate) use text::TextLayout;
+use text::images;
 
 pub(crate) use bookmark::TranscriptBookmark;
 pub(crate) use input::JumpTarget;
@@ -92,9 +97,16 @@ struct VisibleRow {
     activity_ids: Arc<[String]>,
 }
 
+enum RenderContent {
+    Transcript,
+    Document,
+}
+
 /// Shared scrolling and interaction state for compact and detailed transcript presentations.
 pub(crate) struct TranscriptView {
     pub(crate) image_protocol: Option<crate::pets::ImageProtocol>,
+    pub(crate) cell_size: Option<(u32, u32)>,
+    pub(crate) bidi_layout: bool,
     pub(crate) agent_links: Option<crate::backend_id::BackendId>,
     pub(crate) document_links: bool,
     pub(crate) mouse_scroll_speed: f64,
@@ -114,12 +126,17 @@ pub(crate) struct TranscriptView {
     live_key: Option<(u16, ActiveCellTranscriptKey)>,
     live_continuation: bool,
     area: Rect,
+    last_rendered_width: u16,
     prompt_header_target: Option<(Rect, EntryKey)>,
     suppressed_prompt_header: Option<prompt_header::SuppressedHeader>,
     visible: Vec<VisibleRow>,
     selection: Option<Selection>,
     select_mode: Option<SelectMode>,
     select_reveal_pending: bool,
+    dot_focus: Option<dot_navigation::Focus>,
+    dot_scroll_layout: Option<Arc<TextLayout>>,
+    measured_dot_frame: Option<u16>,
+    pub(crate) reply_focus: Option<crate::dot::ReplyFocus>,
     copy_mode: Option<copy_mode::CopyMode>,
     held_reading: Option<ViewSnapshot>,
     search: Search,
@@ -140,6 +157,8 @@ impl Default for TranscriptView {
     fn default() -> Self {
         Self {
             image_protocol: None,
+            cell_size: None,
+            bidi_layout: false,
             agent_links: None,
             document_links: false,
             mouse_scroll_speed: 1.0,
@@ -159,12 +178,17 @@ impl Default for TranscriptView {
             live_key: None,
             live_continuation: false,
             area: Rect::default(),
+            last_rendered_width: 0,
             prompt_header_target: None,
             suppressed_prompt_header: None,
             visible: Vec::new(),
             selection: None,
             select_mode: None,
             select_reveal_pending: false,
+            dot_focus: None,
+            dot_scroll_layout: None,
+            measured_dot_frame: None,
+            reply_focus: None,
             copy_mode: None,
             held_reading: None,
             search: Search::default(),
@@ -209,24 +233,40 @@ impl TranscriptView {
     }
 
     pub(crate) fn render(&mut self, area: Rect, buf: &mut Buffer, cells: &[Arc<dyn HistoryCell>]) {
-        self.paint_rows(area, buf, cells);
+        self.paint_rows(area, buf, cells, RenderContent::Transcript);
         self.finish_collapse_layout(cells);
     }
 
-    fn paint_rows(&mut self, area: Rect, buf: &mut Buffer, cells: &[Arc<dyn HistoryCell>]) {
+    fn begin_frame(&mut self, area: Rect, cells: &[Arc<dyn HistoryCell>]) -> u16 {
         let previous_viewport_height =
             self.area.height + u16::from(self.prompt_header_target.is_some());
         self.composer_tip = None;
         self.prompt_header_target = None;
-        self.cache.begin_frame();
+        self.cache.begin_frame(area.height, self.cell_size);
         self.sync_history_tail(cells);
-        let current_cells = cells;
+        self.cell_size = self.cache.cell_size();
+        previous_viewport_height
+    }
+
+    fn paint_rows(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        current_cells: &[Arc<dyn HistoryCell>],
+        content: RenderContent,
+    ) {
+        // Replies measures its height before painting. Reuse that frame exactly once.
+        let previous_viewport_height = self
+            .measured_dot_frame
+            .take()
+            .unwrap_or_else(|| self.begin_frame(area, current_cells));
         let snapshot = self.snapshot_cells();
-        let cells = snapshot.as_deref().unwrap_or(cells);
+        let cells = snapshot.as_deref().unwrap_or(current_cells);
         let suppressed_prompt_header = self.suppressed_prompt_header.take();
         Clear.render(area, buf);
         let previous_height = self.area.height;
-        let resized = self.area.width != area.width || self.area.bottom() != area.bottom();
+        let resized = self.last_rendered_width != area.width || self.area.bottom() != area.bottom();
+        self.last_rendered_width = area.width;
         let select_width_changed = self
             .visible
             .first()
@@ -237,6 +277,7 @@ impl TranscriptView {
         if resized {
             self.reveal_copy_context(cells);
         }
+        self.reanchor_dot_file(cells, /*pending*/ None);
         self.visible.clear();
         if area.is_empty() {
             self.tail_visible = false;
@@ -260,6 +301,35 @@ impl TranscriptView {
             anchor.offset = layout.position_at(row, /*column*/ 0);
             anchor.row_bias = layout.row_for_offset(anchor.offset) as isize - row as isize;
             self.position = Position::Reading(anchor);
+        }
+        if (resized || previous_viewport_height != area.height || select_reveal_pending)
+            && self.selection.is_none()
+            && !self.is_search_editing()
+            && let Some(index) = self
+                .dot_focus
+                .as_ref()
+                .and_then(|focus| focus.index_in(cells))
+            && let Some(layout) = self.layout(cells, index)
+        {
+            // Reflow can leave only a separator visible. Keep the same message in view
+            // without jumping back to the first row of a partially visible long message.
+            let start = self.start(cells);
+            let inset = area.height.saturating_sub(1) as isize;
+            let end = self.move_rows(cells, start.0, start.1, inset);
+            let first = (index, usize::from(layout.separated));
+            let top = if index < start.0 {
+                first
+            } else if first > end {
+                self.move_rows(cells, first.0, first.1, -inset)
+            } else {
+                start
+            };
+            let top = top.min(self.bottom_start(cells));
+            if top != start
+                && let Some(layout) = self.layout(cells, top.0)
+            {
+                self.read_from_row(cells, top.0, top.1, &layout);
+            }
         }
         // Closing a disclosure can leave its reading anchor below the new scroll limit.
         let clamp_after_collapse = self.disclosure.clamp_after_collapse
@@ -370,10 +440,15 @@ impl TranscriptView {
         {
             self.extend_selection(pointer.x, pointer.y);
         }
-        self.tail_visible = self.current_tail_is_visible(current_cells);
+        self.tail_visible = match content {
+            RenderContent::Transcript => self.current_tail_is_visible(current_cells),
+            // Documents have immutable chunks and no hidden reasoning or live tail.
+            RenderContent::Document => !self.document_has_rows_below(cells),
+        };
         if self.tail_visible {
             self.unseen_activity = false;
         }
+        self.paint_dot_focus(buf, cells);
         self.render_selection(buf);
         self.render_select_cursor(buf);
         if self.history == TranscriptHistoryState::LoadingBeginning && self.is_following() {
@@ -458,6 +533,27 @@ impl TranscriptView {
         }
     }
 
+    pub(crate) fn request_visible_images(
+        &mut self,
+        frames: &crate::tui::FrameRequester,
+        local_workspace: impl Future<Output = bool> + Send + 'static,
+        streaming: Option<&Arc<dyn HistoryCell>>,
+    ) {
+        if self.image_protocol.is_none() || self.mode != HistoryRenderMode::Rich {
+            return;
+        }
+        let streaming = streaming.map(EntryKey::cell);
+        let visible = self
+            .visible
+            .chunk_by(|a, b| a.index == b.index)
+            .filter(|rows| Some(rows[0].key) != streaming)
+            .flat_map(|rows| {
+                let first = &rows[0];
+                images::visible_requests(&first.layout, first.row..first.row + rows.len())
+            });
+        self.cache.images.request(visible, frames, local_workspace);
+    }
+
     pub(crate) fn image_placements(&self) -> Vec<crate::transcript_image::ImagePlacement> {
         let mut placements = Vec::new();
         let mut y = self.area.y;
@@ -465,33 +561,27 @@ impl TranscriptView {
             let entry_y = y;
             y += rows.len() as u16;
             let visible = &rows[0];
-            let Some(image) = visible.layout.visible_image() else {
-                continue;
-            };
-            let image_start = visible.layout.text_row_count();
-            let skip = image_start.saturating_sub(visible.row);
-            if skip >= rows.len() {
-                continue;
+            for (start, indent, image) in images::regions(&visible.layout) {
+                let top = start.max(visible.row);
+                let bottom = (start + usize::from(image.rows)).min(visible.row + rows.len());
+                if top >= bottom
+                    || !image.fits(self.area.width.saturating_sub(indent), self.cell_size)
+                {
+                    continue;
+                }
+                placements.push(crate::transcript_image::ImagePlacement {
+                    image: Arc::clone(image),
+                    area: Rect::new(
+                        self.area.x + indent,
+                        entry_y + (top - visible.row) as u16,
+                        image.columns,
+                        (bottom - top) as u16,
+                    ),
+                    first_row: top - start,
+                    file: None,
+                    terminal_id: None,
+                });
             }
-            let image_indent = if visible.layout.image_left_aligned {
-                // Match the two-column prefix the assistant's Markdown uses.
-                2
-            } else {
-                self.area.width.saturating_sub(image.columns) / 2
-            };
-            let area = Rect::new(
-                self.area.x + image_indent,
-                entry_y + skip as u16,
-                image.columns,
-                (rows.len() - skip) as u16,
-            );
-            placements.push(crate::transcript_image::ImagePlacement {
-                image: Arc::clone(image),
-                area,
-                first_row: visible.row.saturating_sub(image_start),
-                file: None,
-                terminal_id: None,
-            });
         }
         placements
     }
@@ -523,8 +613,10 @@ impl TranscriptView {
         if self.detailed {
             self.sync_live_tail(width, /*key*/ None, lines);
         } else if let Some(row) = summary {
+            let bidi_layout = self.bidi_layout;
             self.sync_live_layout(width, /*key*/ None, |width| {
-                Some(row.layout(width, expanded, auxiliary.to_vec()))
+                let lines = bidi::session_lines(auxiliary.to_vec(), bidi_layout);
+                Some(row.layout(width, expanded, lines))
             });
         } else {
             self.sync_live_activity_tail(width, /*key*/ None, expanded && disclose, |width| {
@@ -569,8 +661,10 @@ impl TranscriptView {
         key: Option<ActiveCellTranscriptKey>,
         lines: impl FnOnce(u16) -> Option<Vec<HyperlinkLine>>,
     ) -> bool {
+        let bidi_layout = self.bidi_layout;
         self.sync_live_layout(width, key, |width| {
-            lines(width).map(|lines| TextLayout::new(lines, width))
+            lines(width)
+                .map(|lines| TextLayout::new(bidi::session_lines(lines, bidi_layout), width))
         })
     }
 
@@ -585,8 +679,10 @@ impl TranscriptView {
             .disclosure
             .keymap
             .primary_hint(crate::keymap::KeymapContext::Global, "open_transcript");
+        let bidi_layout = self.bidi_layout;
         self.sync_live_layout(width, key, |width| {
-            lines(width).map(|lines| layout::activity_layout(lines, width, expanded, shortcut))
+            lines(width)
+                .map(|lines| layout::activity_layout(lines, width, expanded, bidi_layout, shortcut))
         })
     }
 
@@ -619,14 +715,19 @@ impl TranscriptView {
         changed
     }
 
-    pub(crate) fn set_presentation(&mut self, detailed: bool, mode: HistoryRenderMode) {
-        if self.detailed == detailed && self.mode == mode {
-            return;
-        }
+    /// Drop pinned cells and layouts without moving the reading position.
+    pub(crate) fn discard_retained_selection(&mut self) {
         self.selection = None;
         self.select_mode = None;
         self.copy_mode = None;
         self.release_live_reading();
+    }
+
+    pub(crate) fn set_presentation(&mut self, detailed: bool, mode: HistoryRenderMode) {
+        if self.detailed == detailed && self.mode == mode {
+            return;
+        }
+        self.discard_retained_selection();
         self.cache.clear();
         self.suppressed_prompt_header = None;
         self.live_key = None;
@@ -642,7 +743,7 @@ impl TranscriptView {
     }
 
     pub(crate) fn has_active_interaction(&self) -> bool {
-        self.select_mode.is_some()
+        self.is_select_mode()
             || self.selection.is_some()
             || self.search.is_active()
             || self.is_activity_focused()
@@ -689,13 +790,11 @@ impl TranscriptView {
 
     pub(crate) fn jump_to_latest(&mut self) {
         self.disclosure.resume_after_approval = None;
+        self.dot_focus = None;
         self.cancel_search();
         self.cancel_beginning();
         self.position = Position::Latest;
-        self.selection = None;
-        self.select_mode = None;
-        self.copy_mode = None;
-        self.release_live_reading();
+        self.discard_retained_selection();
         self.unseen_activity = false;
         self.disclosure.focused = None;
     }
@@ -712,6 +811,7 @@ impl TranscriptView {
         let current_cells = cells;
         let snapshot = self.snapshot_cells();
         let cells = snapshot.as_deref().unwrap_or(cells);
+        self.reanchor_dot_file(cells, /*pending*/ None);
         let start = self.start(cells);
         let (index, row) = self.move_rows(cells, start.0, start.1, rows);
         if rows < 0
@@ -729,6 +829,13 @@ impl TranscriptView {
         // Anchor visible content, not a hidden header that stays ahead of every older page.
         let index = self.next_nonempty(cells, index).unwrap_or(index);
         if rows > 0 && (index, row) >= self.bottom_start(cells) {
+            if self.has_dot_focus() {
+                let (index, row) = self.bottom_start(cells);
+                if let Some(layout) = self.layout(cells, index) {
+                    self.read_from_row(cells, index, row, &layout);
+                }
+                return;
+            }
             if self.selection.is_none() && !self.search.is_active() {
                 self.jump_to_latest();
             } else {
@@ -748,8 +855,15 @@ impl TranscriptView {
         cells: &[Arc<dyn HistoryCell>],
         index: usize,
         row: usize,
-        layout: &TextLayout,
+        layout: &Arc<TextLayout>,
     ) {
+        // A scroll can run between replacement and paint. Remember the actual
+        // layout used for this anchor instead of interpreting it in the old frame.
+        self.dot_scroll_layout = layout
+            .dot_frame
+            .as_ref()
+            .filter(|frame| !frame.files.is_empty())
+            .map(|_| Arc::clone(layout));
         let offset = layout.position_at(row, /*column*/ 0);
         self.position = Position::Reading(Anchor {
             key: self.entry_key(cells, index),
@@ -831,10 +945,7 @@ impl TranscriptView {
             Position::Reading(anchor) => {
                 let index = self.resolve(cells, anchor);
                 let row = self.layout(cells, index).map_or(/*default*/ 0, |layout| {
-                    layout
-                        .row_for_offset(anchor.offset)
-                        .saturating_add_signed(anchor.row_bias.saturating_neg())
-                        .min(layout.row_count().saturating_sub(/*rhs*/ 1))
+                    layout.reading_row(anchor.offset, anchor.row_bias)
                 });
                 self.position = Position::Reading(Anchor {
                     key: self.entry_key(cells, index),
